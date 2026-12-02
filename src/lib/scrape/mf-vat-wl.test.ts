@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   MF_WL_API_DEFAULT_BASE_URL,
-  MF_WL_API_LEGACY_BASE_URL,
   MF_WL_API_TEST_BASE_URL,
   buildMfVatWlSearchNipUrl,
   getMfVatWlApiBaseUrl,
@@ -27,7 +26,6 @@ test("default VAT WL API base and search URL", () => {
     );
     assert.deepEqual(getMfVatWlSearchNipPrefixes(), [
       `${MF_WL_API_DEFAULT_BASE_URL}/search/nip`,
-      `${MF_WL_API_LEGACY_BASE_URL}/search/nip`,
     ]);
   } finally {
     if (prev === undefined) delete process.env[ENV_KEY];
@@ -80,7 +78,6 @@ test("krsFromNip uses configured VAT WL URL (mocked fetch)", async () => {
         `^${MF_WL_API_DEFAULT_BASE_URL.replace(/\./g, "\\.")}/search/nip/7740001454\\?date=`,
       ),
     );
-    assert.equal(calls.filter((u) => u.includes("wl-api.mf.gov.pl")).length, 0);
   } finally {
     if (prev === undefined) delete process.env[ENV_KEY];
     else process.env[ENV_KEY] = prev;
