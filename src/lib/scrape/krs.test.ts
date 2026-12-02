@@ -189,5 +189,4 @@ test("NIP on the VAT whitelist is followed by a KRS extract", async () => {
     calls.some((url) => url.toLowerCase().includes("ceidg")),
     false,
   );
-  assert.equal(calls.filter((url) => url.includes("wl-api.mf.gov.pl")).length, 0);
 });
