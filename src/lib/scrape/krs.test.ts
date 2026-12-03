@@ -112,6 +112,29 @@ test("KRS search by company name returns null when tokens do not overlap", async
   assert.equal(hit, null);
 });
 
+test("extractRegistryIds does not merge NIP and KRS from separate list items", () => {
+  const mixed =
+    "Firma A · NIP 5512617657, opis działalności\nFirma B · KRS 0000111111, inna lokalizacja";
+  const ids = extractRegistryIds(mixed);
+  assert.equal(ids.nip, "5512617657");
+  assert.equal(ids.krs, undefined);
+});
+
+test("KRS search tie on equal best score returns null", async () => {
+  const fetchImpl: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        content: [
+          { krs: "0000898248", nazwa: "Maspex Wadowice Sp. z o.o." },
+          { krs: "0000777777", nazwa: "Maspex Food Sp. z o.o." },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  const hit = await searchKrsByCompanyName("Maspex", { fetchImpl });
+  assert.equal(hit, null);
+});
+
 test("KRS search fails open on 403", async () => {
   const fetchImpl: typeof fetch = async () => new Response("blocked", { status: 403 });
   const hit = await searchKrsByCompanyName("Maspex", { fetchImpl });

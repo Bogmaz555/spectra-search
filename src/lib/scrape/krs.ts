@@ -83,13 +83,12 @@ export function normalizeRegon(raw: string): string | null {
   return null;
 }
 
-/** Labeled KRS / NIP / REGON; bare 10-digit NIP only in short snippet-like text. */
-export function extractRegistryIds(text: string): {
+function extractRegistryIdsFromChunk(chunk: string): {
   krs?: string;
   nip?: string;
   regon?: string;
 } {
-  const sample = text.slice(0, 80_000);
+  const sample = chunk.slice(0, 4_000);
   let krs: string | undefined;
   let nip: string | undefined;
   let regon: string | undefined;
@@ -125,6 +124,30 @@ export function extractRegistryIds(text: string): {
   };
 }
 
+/** Labeled KRS / NIP / REGON within one snippet chunk — never mix NIP firmy A z KRS firmy B. */
+export function extractRegistryIds(text: string): {
+  krs?: string;
+  nip?: string;
+  regon?: string;
+} {
+  const sample = text.slice(0, 80_000);
+  const lines = sample.split(/\n+/);
+  for (const line of lines) {
+    const ids = extractRegistryIdsFromChunk(line);
+    if (ids.nip && ids.krs) return ids;
+  }
+  for (const line of lines) {
+    const ids = extractRegistryIdsFromChunk(line);
+    if (ids.krs || ids.nip || ids.regon) return ids;
+  }
+  const byPipe = sample.split(/\s*\|\s*/);
+  for (const chunk of byPipe) {
+    const ids = extractRegistryIdsFromChunk(chunk);
+    if (ids.krs || ids.nip || ids.regon) return ids;
+  }
+  return extractRegistryIdsFromChunk(sample.slice(0, 600));
+}
+
 export interface KrsSearchHit {
   krs: string;
   name: string;
@@ -132,23 +155,77 @@ export interface KrsSearchHit {
   rejestr?: string;
 }
 
+export const KRS_TOKEN_STOP = new Set(
+  [
+    "meble",
+    "mebli",
+    "polska",
+    "polski",
+    "firma",
+    "firmy",
+    "sp",
+    "zoo",
+    "z",
+    "oo",
+    "sa",
+    "s",
+    "uslugi",
+    "usługi",
+    "handel",
+    "produkcja",
+    "produkcyjna",
+    "producent",
+    "producenta",
+    "producentow",
+    "producentów",
+    "produkty",
+    "technologia",
+    "grupa",
+    "holding",
+    "the",
+    "and",
+    "podkarpacie",
+    "rzeszow",
+    "rzeszów",
+    "warszawa",
+    "krakow",
+    "kraków",
+    "wadowice",
+    "tapicerka",
+    "samochodowa",
+    "samochodowej",
+  ].map((w) => w.toLowerCase()),
+);
+
+export function significantTokens(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^\p{L}\d]+/u)
+    .filter((t) => t.length > 2 && !KRS_TOKEN_STOP.has(t));
+}
+
 export function tokenOverlap(a: string, b: string): number {
-  const ta = new Set(
-    a
-      .toLowerCase()
-      .split(/[^\p{L}\d]+/u)
-      .filter((t) => t.length > 2),
-  );
-  const tb = new Set(
-    b
-      .toLowerCase()
-      .split(/[^\p{L}\d]+/u)
-      .filter((t) => t.length > 2),
-  );
+  const ta = new Set(significantTokens(a));
+  const tb = new Set(significantTokens(b));
   if (!ta.size || !tb.size) return 0;
   let shared = 0;
   for (const t of ta) if (tb.has(t)) shared += 1;
   return shared / Math.max(ta.size, tb.size);
+}
+
+/** Score 0–1 for KRS search-by-name; 0 = no match (insufficient distinctive tokens). */
+export function krsNameMatchScore(query: string, label: string): number {
+  const q = query.trim().toLowerCase();
+  const labelNorm = label.trim().toLowerCase();
+  if (!q || !labelNorm) return 0;
+  if (q.length >= 4 && labelNorm.includes(q)) return 1;
+  if (labelNorm.length >= 4 && q.includes(labelNorm)) return 1;
+  const tq = significantTokens(query);
+  const tl = new Set(significantTokens(label));
+  if (!tq.length || !tl.size) return 0;
+  const shared = tq.filter((t) => tl.has(t));
+  if (shared.length >= 2) return shared.length / tq.length;
+  return 0;
 }
 
 /** Public KRS search UI API (may return 403 from some datacenters — fail open). */
@@ -192,11 +269,12 @@ export async function searchKrsByCompanyName(
     if (!rows.length) return null;
     let best: KrsSearchHit | null = null;
     let bestScore = 0;
+    let ties = 0;
     for (const row of rows) {
       const krs = row.krs ? normalizeKrs(String(row.krs)) : null;
       const label = row.nazwa?.trim();
       if (!krs || !label) continue;
-      const score = tokenOverlap(query, label);
+      const score = krsNameMatchScore(query, label);
       const hit: KrsSearchHit = {
         krs,
         name: label,
@@ -206,9 +284,12 @@ export async function searchKrsByCompanyName(
       if (score > bestScore) {
         best = hit;
         bestScore = score;
+        ties = 1;
+      } else if (score > 0 && Math.abs(score - bestScore) < 1e-6) {
+        ties += 1;
       }
     }
-    if (!best || bestScore <= 0) return null;
+    if (!best || bestScore <= 0 || ties > 1) return null;
     return best;
   } catch {
     return null;
@@ -420,8 +501,9 @@ export async function resolveCapexRegistry(input: {
   const fetchImpl = input.fetchImpl ?? fetch;
   const totalBudgetMs = input.timeoutMs ?? KRS_REGISTRY_BUDGET_MS;
   const budgetStart = Date.now();
-  const sliceMs = (min = 2_000) =>
-    Math.max(min, Math.min(KRS_NAME_SEARCH_TIMEOUT_MS, totalBudgetMs - (Date.now() - budgetStart)));
+  const budgetRemaining = () => Math.max(0, totalBudgetMs - (Date.now() - budgetStart));
+  const sliceMs = () => Math.min(KRS_NAME_SEARCH_TIMEOUT_MS, budgetRemaining());
+  const KRS_STEP_MIN_MS = 800;
 
   let krs = input.krs ? (normalizeKrs(input.krs, { fromKrsContext: true }) ?? undefined) : undefined;
   let nip = input.nip ? (normalizeNip(input.nip) ?? undefined) : undefined;
@@ -434,10 +516,10 @@ export async function resolveCapexRegistry(input: {
     !krs &&
     !nip;
 
-  if (maySearchByName && sliceMs() >= 2_000) {
+  if (maySearchByName && budgetRemaining() >= KRS_STEP_MIN_MS) {
     const found = await searchKrsByCompanyName(input.companyName!, {
       fetchImpl,
-      timeoutMs: sliceMs(),
+      timeoutMs: Math.max(KRS_STEP_MIN_MS, sliceMs()),
     });
     if (found) {
       krs = found.krs;
@@ -447,8 +529,12 @@ export async function resolveCapexRegistry(input: {
 
   if (!krs && !nip) return { people: [], name: whitelistName, note: whitelistName ? undefined : note };
 
-  if (!krs && nip && sliceMs() >= 2_000) {
-    const resolved = await krsFromNip(nip, { fetchImpl, timeoutMs: sliceMs(), now: input.now });
+  if (!krs && nip && budgetRemaining() >= KRS_STEP_MIN_MS) {
+    const resolved = await krsFromNip(nip, {
+      fetchImpl,
+      timeoutMs: Math.max(KRS_STEP_MIN_MS, sliceMs()),
+      now: input.now,
+    });
     krs = resolved.krs;
     nip = resolved.nip ?? nip;
     whitelistName = resolved.name;
@@ -460,7 +546,10 @@ export async function resolveCapexRegistry(input: {
   }
 
   try {
-    const extract = await fetchKrsExtract(krs, { fetchImpl, timeoutMs: sliceMs() });
+    const extract = await fetchKrsExtract(krs, {
+      fetchImpl,
+      timeoutMs: Math.max(KRS_STEP_MIN_MS, sliceMs()),
+    });
     if (!extract) {
       return {
         krs,

@@ -1,4 +1,4 @@
-import { extractRegistryIds, tokenOverlap } from "./krs.ts";
+import { extractRegistryIds, krsNameMatchScore, significantTokens, tokenOverlap } from "./krs.ts";
 import type { CompanyLead, SearchHit } from "./types.ts";
 
 const BUSINESS_MARKERS =
@@ -13,6 +13,54 @@ const SCIENTIFIC_MARKERS =
 const SKIP_HOSTS =
   /(?:^|\.)((?:wikipedia|wikidata|github|news\.ycombinator|stackoverflow|stackexchange|arxiv)\.)/i;
 
+const LEGAL_FORM_RE =
+  /\b(sp\.\s*z\s*o\.?\s*o\.?|spółka\s+z\s+ograniczoną|sp\.\s*k\.?|sp\.\s*j\.?|s\.?\s*a\.?|spółdzielnia)\b/i;
+
+const QUOTED_NAME_RE = /[„""']([^„""']{2,80})[""'']|\"([^\"]{2,80})\"/;
+
+const GENERIC_TOPIC_WORDS = new Set(
+  [
+    "meble",
+    "mebli",
+    "tapicerka",
+    "samochodowa",
+    "samochodowej",
+    "podkarpacie",
+    "małopolska",
+    "małopolskie",
+    "śląsk",
+    "śląskie",
+    "rzeszów",
+    "rzeszow",
+    "warszawa",
+    "kraków",
+    "krakow",
+    "gdańsk",
+    "wrocław",
+    "poznań",
+    "łódź",
+    "bitcoin",
+    "ethereum",
+    "crypto",
+    "kryptowalut",
+    "produkty",
+    "produkcja",
+    "usługi",
+    "uslugi",
+    "handel",
+    "hurt",
+    "detal",
+    "branża",
+    "branza",
+    "rynek",
+    "rynku",
+    "automatyka",
+    "robotyzacja",
+    "pakowanie",
+    "opakowania",
+  ].map((w) => w.toLowerCase()),
+);
+
 function isTechnicalLookupQuery(query: string): boolean {
   const q = query.trim();
   if (!q) return false;
@@ -21,7 +69,30 @@ function isTechnicalLookupQuery(query: string): boolean {
   const tokens = q.split(/\s+/).filter(Boolean);
   const hasRegistryLabel = /\b(nip|krs|regon)\b/i.test(q);
   if (!hasRegistryLabel && tokens.some((t) => /\d/.test(t) && t.length <= 8)) return true;
+  if (tokens.length === 1 && GENERIC_TOPIC_WORDS.has(tokens[0].toLowerCase())) return true;
   return false;
+}
+
+function hasDistinctiveProperName(text: string): boolean {
+  const tokens = text.split(/\s+/).filter(Boolean);
+  return tokens.some((t) => {
+    const lower = t.toLowerCase();
+    if (GENERIC_TOPIC_WORDS.has(lower)) return false;
+    if (/^[\p{Lu}][\p{Ll}+]{2,}/u.test(t)) return true;
+    return t.length >= 4 && /^[\p{L}]+$/u.test(t) && !GENERIC_TOPIC_WORDS.has(lower);
+  });
+}
+
+/** Strong signal that text is a company legal name, not a sector phrase. */
+export function companyNameSignals(text: string): boolean {
+  const q = text.trim();
+  if (!q) return false;
+  if (LEGAL_FORM_RE.test(q)) return true;
+  if (QUOTED_NAME_RE.test(q)) return true;
+  const labeled = extractRegistryIds(q);
+  if (labeled.krs || labeled.nip) return true;
+  if (/\b(nip|krs|regon)\s*[:.\s]?\s*\d/i.test(q)) return true;
+  return hasDistinctiveProperName(q) && !INDUSTRY_LISTING_MARKERS.test(q);
 }
 
 /** Industry / market listing (not a single company name). */
@@ -37,13 +108,8 @@ export function isExplicitCompanyNameQuery(query: string): boolean {
   if (q.length < 2) return false;
   if (isIndustryListingQuery(q)) return false;
   if (isTechnicalLookupQuery(q)) return false;
-  const labeled = extractRegistryIds(q);
-  if (labeled.krs || labeled.nip) return true;
-  if (/\b(nip|krs|regon)\s*[:.\s]?\s*\d/i.test(q)) return true;
-  const tokens = q.split(/\s+/).filter(Boolean);
-  if (!tokens.length || tokens.length > 6) return false;
-  if (BUSINESS_MARKERS.test(q)) return false;
-  return tokens.every((t) => /^[\p{L}][\p{L}'.-]*$/u.test(t) || /^[\p{L}]+\s+[\p{L}.]+$/u.test(t));
+  if (BUSINESS_MARKERS.test(q) && !LEGAL_FORM_RE.test(q)) return false;
+  return companyNameSignals(q);
 }
 
 /** Heuristic: B2B / firm discovery rather than academic research. */
@@ -55,7 +121,15 @@ export function isBusinessDiscoveryQuery(query: string): boolean {
   if (BUSINESS_MARKERS.test(q) || isIndustryListingQuery(q)) return true;
   const labeled = extractRegistryIds(q);
   if (labeled.krs || labeled.nip) return true;
-  if (isExplicitCompanyNameQuery(q)) return true;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (
+    tokens.length >= 2 &&
+    tokens.length <= 8 &&
+    !isScientificQuery(q) &&
+    /^[\p{L}\d\s,'.-]+$/u.test(q)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -157,39 +231,44 @@ export function buildCompanyLeads(hits: SearchHit[], limit = 20): CompanyLead[] 
 }
 
 export function guessCompanyName(query: string, hits: SearchHit[]): string | undefined {
-  if (!isExplicitCompanyNameQuery(query)) return undefined;
   const fromQuery = query
     .replace(/\b(nip|krs|regon)\b.*$/gi, "")
     .replace(/\b\d{10}\b/g, "")
     .trim();
-  const tokens = fromQuery.split(/\s+/).filter(Boolean);
-  if (tokens.length && tokens.length <= 5) {
-    return tokens.join(" ");
+  if (companyNameSignals(fromQuery)) {
+    const quoted = fromQuery.match(QUOTED_NAME_RE)?.[1] ?? fromQuery.match(QUOTED_NAME_RE)?.[2];
+    if (quoted?.trim()) return quoted.trim();
+    return fromQuery;
   }
   for (const hit of hits) {
     if (SKIP_HOSTS.test(hit.url)) continue;
     const title = hit.title?.trim();
-    if (title && title.length >= 3 && title.length < 120) return title.split(/\s*[|\-–—]\s*/)[0]?.trim() || title;
+    if (!title || title.length < 3 || title.length >= 120) continue;
+    const head = title.split(/\s*[|\-–—]\s*/)[0]?.trim() || title;
+    if (companyNameSignals(head)) return head;
   }
   return undefined;
 }
 
-function leadMatchesRegistry(
+function leadMatchScore(
   lead: CompanyLead,
   registry: { nip?: string; krs?: string; name?: string },
-): boolean {
-  if (registry.krs && lead.krs) return registry.krs === lead.krs;
-  if (registry.nip && lead.nip) return registry.nip === lead.nip;
-  if (registry.name && tokenOverlap(lead.name, registry.name) >= 0.34) return true;
-  if (registry.name && lead.url) {
-    try {
-      const host = hostLabel(lead.url).split(".")[0] ?? "";
-      if (host.length > 2 && tokenOverlap(host, registry.name) >= 0.5) return true;
-    } catch {
-      /* ignore */
+): number {
+  if (registry.krs && lead.krs === registry.krs) return 1;
+  if (registry.nip && lead.nip === registry.nip) return 1;
+  if (registry.name) {
+    const nameScore = krsNameMatchScore(lead.name, registry.name);
+    if (nameScore > 0) return nameScore;
+    const host = lead.url ? hostLabel(lead.url).split(".")[0] ?? "" : "";
+    if (host.length > 2) {
+      const hostScore = krsNameMatchScore(host, registry.name);
+      if (hostScore > 0) return hostScore * 0.9;
     }
+    const overlap = tokenOverlap(lead.name, registry.name);
+    const sig = significantTokens(registry.name);
+    if (sig.length >= 2 && overlap >= 0.5) return overlap;
   }
-  return false;
+  return 0;
 }
 
 export function mergeRegistryIntoLeads(
@@ -197,8 +276,16 @@ export function mergeRegistryIntoLeads(
   registry: { nip?: string; krs?: string; name?: string },
 ): CompanyLead[] {
   if (!registry.krs && !registry.nip && !registry.name) return leads;
-  const idx = leads.findIndex((lead) => leadMatchesRegistry(lead, registry));
-  if (idx < 0) return leads;
+  let idx = -1;
+  let best = 0;
+  for (let i = 0; i < leads.length; i += 1) {
+    const score = leadMatchScore(leads[i], registry);
+    if (score > best) {
+      best = score;
+      idx = i;
+    }
+  }
+  if (idx < 0 || best <= 0) return leads;
   return leads.map((lead, i) => {
     if (i !== idx) return lead;
     return {

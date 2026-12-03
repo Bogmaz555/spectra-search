@@ -150,10 +150,27 @@ test("B2B grade is capped when most crawled pages are blocked", () => {
     markdown: blocked ? "Just a moment" : "x ".repeat(120),
     textPreview: "",
     crawlOutcome: blocked ? ("blocked" as const) : ("ok" as const),
-    links: blocked ? [] : [{ href: "https://ok.example/c", text: "c", external: false }],
+    links: blocked
+      ? []
+      : Array.from({ length: 8 }, (_, i) => ({
+          href: `https://ok.example/p${i}`,
+          text: `p${i}`,
+          external: false,
+        })),
     media: [],
-    structured: blocked ? [] : [{ key: "title", value: "Firma", source: "spectra" }],
-    patterns: blocked ? [] : [{ label: "list", items: ["a", "b", "c"], confidence: 0.8 }],
+    structured: blocked
+      ? []
+      : Array.from({ length: 5 }, (_, i) => ({
+          key: `k${i}`,
+          value: `v${i}`,
+          source: "spectra",
+        })),
+    patterns: blocked
+      ? []
+      : [
+          { label: "list", items: ["a", "b", "c"], confidence: 0.8 },
+          { label: "list2", items: ["d", "e"], confidence: 0.7 },
+        ],
     interactive: [],
     mobile: { hasAppLinks: false, isMobileOptimized: false },
     wordCount: blocked ? 5 : 220,
@@ -164,12 +181,12 @@ test("B2B grade is capped when most crawled pages are blocked", () => {
   });
   const scored = scoreEffectiveness({
     hits: [{ title: "A", url: "https://example.com", snippet: "s", source: "serpapi" }],
-    sources: [stubSource(true), stubSource(true), stubSource(false)],
+    sources: [stubSource(true), stubSource(true), stubSource(true), stubSource(false)],
     resolvedMode: "search",
     businessDiscovery: true,
   });
-  assert.notEqual(scored.grade, "A");
-  assert.ok(scored.factors.some((f) => /zablokowan/i.test(f.detail) || f.label === "Jakość B2B"));
+  assert.equal(scored.grade, "C");
+  assert.ok(scored.factors.some((f) => f.label === "Jakość B2B"));
 });
 
 test("word overlap does not change the collection score and is not called verification", () => {

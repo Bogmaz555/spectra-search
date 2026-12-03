@@ -32,6 +32,11 @@ test("business discovery disables arXiv but not science queries", () => {
   assert.equal(guessCompanyName("producenci mebli Podkarpacie", []), undefined);
   assert.equal(isBusinessDiscoveryQuery("Maspex Wadowice"), true);
   assert.equal(isExplicitCompanyNameQuery("Maspex Wadowice"), true);
+  assert.equal(isExplicitCompanyNameQuery("meble Podkarpacie"), false);
+  assert.equal(isExplicitCompanyNameQuery("tapicerka samochodowa Rzeszów"), false);
+  assert.equal(isExplicitCompanyNameQuery("bitcoin"), false);
+  assert.equal(guessCompanyName("meble Podkarpacie", []), undefined);
+  assert.equal(guessCompanyName("bitcoin", [{ title: "Bitcoin", url: "https://x.com", snippet: "", source: "ddg" }]), undefined);
   assert.equal(discoverySkipProviderIds("producenci żywności w małopolsce").includes("arxiv"), true);
   assert.equal(discoverySkipProviderIds("transformer architecture arxiv").includes("arxiv"), false);
   assert.equal(isScientificQuery("transformer architecture arxiv"), true);
@@ -52,6 +57,29 @@ test("registry ids are taken per hit not a merged blob", () => {
   assert.equal(ids.nip, "5512617657");
   const firstOnly = extractRegistryIds("Bez rejestru\nOpis bez numerów.");
   assert.equal(firstOnly.nip, undefined);
+});
+
+test("merge registry picks best lead not the first row", () => {
+  const leads = [
+    {
+      name: "Inna firma",
+      url: "https://inna.pl",
+      snippet: "Opis",
+      source: "ddg",
+    },
+    {
+      name: "Maspex Wadowice",
+      url: "https://maspex.com",
+      snippet: "Producent żywności",
+      source: "serpapi",
+    },
+  ];
+  const merged = mergeRegistryIntoLeads(leads, {
+    krs: "0000898248",
+    name: "MASPEX WADOWICE SPÓŁKA Z OGRANICZONĄ ODPOWIEDZIALNOŚCIĄ",
+  });
+  assert.equal(merged[0].krs, undefined);
+  assert.equal(merged[1].krs, "0000898248");
 });
 
 test("merge registry only into matching lead and keep lead title", () => {

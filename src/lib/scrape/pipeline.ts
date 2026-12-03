@@ -36,6 +36,7 @@ import {
   guessCompanyName,
   isBusinessDiscoveryQuery,
   isExplicitCompanyNameQuery,
+  isIndustryListingQuery,
   mergeRegistryIntoLeads,
   registryIdsFromHits,
 } from "./company-query.ts";
@@ -45,6 +46,7 @@ import {
   extractRegistryIds,
   krsDiscoveryStatus,
   krsSourceResult,
+  KRS_REGISTRY_BUDGET_MS,
   resolveCapexRegistry,
   type KrsRegistry,
 } from "./krs.ts";
@@ -1000,32 +1002,41 @@ export async function runSpectra(
   let companyLeads = buildCompanyLeads(hits);
   let searchRegistry: KrsRegistry | null = null;
 
-  if (resolved === "search" && isBusinessDiscoveryQuery(query) && timeLeft(ctx) > 5_000) {
+  if (
+    resolved === "search" &&
+    isBusinessDiscoveryQuery(query) &&
+    !isIndustryListingQuery(query) &&
+    timeLeft(ctx) > 5_000
+  ) {
     const ids = registryIdsFromHits(hits);
     const companyName = guessCompanyName(query, hits);
     const searchByName = Boolean(companyName) && isExplicitCompanyNameQuery(query);
-    try {
-      searchRegistry = await resolveCapexRegistry({
-        krs: ids.krs,
-        nip: ids.nip,
-        companyName,
-        searchByName,
-        fetchImpl: ctx.fetchImpl,
-      });
-      companyLeads = mergeRegistryIntoLeads(companyLeads, searchRegistry);
-      const krsRow = krsDiscoveryStatus(searchRegistry);
-      discovery.push({
-        id: "krs",
-        label: "KRS (api-krs.ms.gov.pl)",
-        status: krsRow.status,
-        hits: searchRegistry.people.length,
-        durationMs: 0,
-        message: searchRegistry.krs
-          ? `${krsRow.message}${searchByName && !ids.krs ? " · wyszukiwanie po nazwie" : ""}`
-          : krsRow.message,
-      });
-    } catch {
-      /* registry is optional in search */
+    const shouldResolveKrs = Boolean(ids.krs || ids.nip || searchByName);
+    if (shouldResolveKrs) {
+      try {
+        searchRegistry = await resolveCapexRegistry({
+          krs: ids.krs,
+          nip: ids.nip,
+          companyName,
+          searchByName,
+          fetchImpl: ctx.fetchImpl,
+          timeoutMs: Math.min(KRS_REGISTRY_BUDGET_MS, Math.max(1_500, timeLeft(ctx) - 500)),
+        });
+        companyLeads = mergeRegistryIntoLeads(companyLeads, searchRegistry);
+        const krsRow = krsDiscoveryStatus(searchRegistry);
+        discovery.push({
+          id: "krs",
+          label: "KRS (api-krs.ms.gov.pl)",
+          status: krsRow.status,
+          hits: searchRegistry.people.length,
+          durationMs: 0,
+          message: searchRegistry.krs
+            ? `${krsRow.message}${searchByName && !ids.krs ? " · wyszukiwanie po nazwie" : ""}`
+            : krsRow.message,
+        });
+      } catch {
+        /* registry is optional in search */
+      }
     }
   }
 
