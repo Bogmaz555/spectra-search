@@ -58,7 +58,7 @@ export function parseCapexInput(raw: string): CapexInput {
     }
     if (/^\d{10}$/.test(token)) {
       if (token.startsWith("000")) {
-        if (!krs) krs = normalizeKrs(token) ?? undefined;
+        if (!krs) krs = normalizeKrs(token, { fromKrsContext: true }) ?? undefined;
       } else if (isValidNip(token)) {
         if (!nip) nip = token;
       } else if (!krs) {
@@ -66,7 +66,7 @@ export function parseCapexInput(raw: string): CapexInput {
       }
       continue;
     }
-    if (krs && normalizeKrs(token) === krs && /^\d{1,10}$/.test(token)) continue;
+    if (krs && normalizeKrs(token, { fromKrsContext: true }) === krs && /^\d{1,10}$/.test(token)) continue;
     if (nip && token.replace(/\D/g, "") === nip) continue;
     words.push(token);
   }

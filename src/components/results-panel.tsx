@@ -199,7 +199,7 @@ export function ResultsPanel({ result }: { result: SpectraResult }) {
             </section>
           )}
 
-          {result.hits.length > 0 && result.companyLeads.length === 0 && (
+          {result.hits.length > 0 && (
             <section className="rounded-[var(--radius-xl)] border border-border bg-surface/60 p-4 sm:p-5">
               <h3 className="mb-3 text-sm font-semibold text-fg">Wyniki discovery</h3>
               <ul className="space-y-2">

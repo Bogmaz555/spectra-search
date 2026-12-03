@@ -15,6 +15,8 @@ const KRS_ORIGIN = "https://api-krs.ms.gov.pl/api/krs/OdpisAktualny";
 const KRS_SEARCH_URL = "https://wyszukiwarka-krs.ms.gov.pl/api/wyszukiwarka/krs";
 const NIP_WEIGHTS = [6, 5, 7, 2, 3, 4, 5, 6, 7];
 const KRS_NAME_SEARCH_TIMEOUT_MS = 6_000;
+/** Shared wall-clock budget for name search + VAT WL + KRS extract in one resolve call. */
+export const KRS_REGISTRY_BUDGET_MS = 8_000;
 
 export interface KrsRegistry {
   krs?: string;
@@ -57,12 +59,15 @@ export function isValidNip(nip: string): boolean {
   return mod === Number(nip[9]);
 }
 
-export function normalizeKrs(raw: string): string | null {
+/** Pad to 10 digits only for 7–10 digit strings, or shorter tokens already labeled as KRS. */
+export function normalizeKrs(raw: string, opts?: { fromKrsContext?: boolean }): string | null {
   const digits = raw.replace(/\D/g, "");
   if (!digits || digits.length > 10) return null;
-  const padded = digits.padStart(10, "0");
-  if (/^0+$/.test(padded)) return null;
-  return padded;
+  if (/^0+$/.test(digits)) return null;
+  if (digits.length === 10) return digits;
+  if (digits.length >= 7 && digits.length <= 9) return digits.padStart(10, "0");
+  if (opts?.fromKrsContext && digits.length >= 1 && digits.length <= 6) return digits.padStart(10, "0");
+  return null;
 }
 
 export function normalizeNip(raw: string): string | null {
@@ -93,7 +98,7 @@ export function extractRegistryIds(text: string): {
   const regonRe = /\bREGON[:\s.-]*(\d{9,14})\b/gi;
   let match: RegExpExecArray | null;
   while ((match = krsRe.exec(sample))) {
-    const normalized = normalizeKrs(match[1] ?? "");
+    const normalized = normalizeKrs(match[1] ?? "", { fromKrsContext: true });
     if (normalized) {
       krs = normalized;
       break;
@@ -113,13 +118,6 @@ export function extractRegistryIds(text: string): {
       break;
     }
   }
-  if (!nip && sample.length <= 2_000) {
-    const bare = sample.match(/\b(\d{3})[-\s]?(\d{3})[-\s]?(\d{2})[-\s]?(\d{2})\b/);
-    if (bare) {
-      const candidate = normalizeNip(`${bare[1]}${bare[2]}${bare[3]}${bare[4]}`);
-      if (candidate) nip = candidate;
-    }
-  }
   return {
     ...(krs ? { krs } : {}),
     ...(nip ? { nip } : {}),
@@ -134,7 +132,7 @@ export interface KrsSearchHit {
   rejestr?: string;
 }
 
-function tokenOverlap(a: string, b: string): number {
+export function tokenOverlap(a: string, b: string): number {
   const ta = new Set(
     a
       .toLowerCase()
@@ -210,13 +208,8 @@ export async function searchKrsByCompanyName(
         bestScore = score;
       }
     }
-    return best ?? (rows[0]?.krs && rows[0]?.nazwa
-      ? {
-          krs: normalizeKrs(String(rows[0].krs))!,
-          name: String(rows[0].nazwa),
-          ...(rows[0].miejscowosc ? { miejscowosc: rows[0].miejscowosc } : {}),
-        }
-      : null);
+    if (!best || bestScore <= 0) return null;
+    return best;
   } catch {
     return null;
   }
@@ -328,7 +321,7 @@ export async function fetchKrsExtract(
   krs: string,
   opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
 ): Promise<ParsedExtract | null> {
-  const id = normalizeKrs(krs);
+  const id = normalizeKrs(krs, { fromKrsContext: true });
   if (!id) return null;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 8_000;
@@ -374,7 +367,9 @@ async function krsFromNip(
       const subject = body.result?.subject;
       if (!subject) return { nip, note: CEIDG_LIMIT_NOTE };
       const krs =
-        typeof subject.krs === "string" ? (normalizeKrs(subject.krs) ?? undefined) : undefined;
+        typeof subject.krs === "string"
+          ? (normalizeKrs(subject.krs, { fromKrsContext: true }) ?? undefined)
+          : undefined;
       const name = subject.name?.trim() || undefined;
       if (!krs) return { nip, name, note: CEIDG_LIMIT_NOTE };
       const subjectNip = subject.nip ? normalizeNip(subject.nip) : null;
@@ -416,19 +411,34 @@ export async function resolveCapexRegistry(input: {
   krs?: string;
   nip?: string;
   companyName?: string;
+  /** When false, skip public KRS search-by-name (industry / vague queries). */
+  searchByName?: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   now?: Date;
 }): Promise<KrsRegistry> {
   const fetchImpl = input.fetchImpl ?? fetch;
-  const timeoutMs = input.timeoutMs ?? 8_000;
-  let krs = input.krs ? (normalizeKrs(input.krs) ?? undefined) : undefined;
+  const totalBudgetMs = input.timeoutMs ?? KRS_REGISTRY_BUDGET_MS;
+  const budgetStart = Date.now();
+  const sliceMs = (min = 2_000) =>
+    Math.max(min, Math.min(KRS_NAME_SEARCH_TIMEOUT_MS, totalBudgetMs - (Date.now() - budgetStart)));
+
+  let krs = input.krs ? (normalizeKrs(input.krs, { fromKrsContext: true }) ?? undefined) : undefined;
   let nip = input.nip ? (normalizeNip(input.nip) ?? undefined) : undefined;
   let note: string | undefined;
   let whitelistName: string | undefined;
 
-  if (!krs && input.companyName?.trim()) {
-    const found = await searchKrsByCompanyName(input.companyName, { fetchImpl, timeoutMs });
+  const maySearchByName =
+    input.searchByName !== false &&
+    Boolean(input.companyName?.trim()) &&
+    !krs &&
+    !nip;
+
+  if (maySearchByName && sliceMs() >= 2_000) {
+    const found = await searchKrsByCompanyName(input.companyName!, {
+      fetchImpl,
+      timeoutMs: sliceMs(),
+    });
     if (found) {
       krs = found.krs;
       whitelistName = found.name;
@@ -437,8 +447,8 @@ export async function resolveCapexRegistry(input: {
 
   if (!krs && !nip) return { people: [], name: whitelistName, note: whitelistName ? undefined : note };
 
-  if (!krs && nip) {
-    const resolved = await krsFromNip(nip, { fetchImpl, timeoutMs, now: input.now });
+  if (!krs && nip && sliceMs() >= 2_000) {
+    const resolved = await krsFromNip(nip, { fetchImpl, timeoutMs: sliceMs(), now: input.now });
     krs = resolved.krs;
     nip = resolved.nip ?? nip;
     whitelistName = resolved.name;
@@ -450,7 +460,7 @@ export async function resolveCapexRegistry(input: {
   }
 
   try {
-    const extract = await fetchKrsExtract(krs, { fetchImpl, timeoutMs });
+    const extract = await fetchKrsExtract(krs, { fetchImpl, timeoutMs: sliceMs() });
     if (!extract) {
       return {
         krs,

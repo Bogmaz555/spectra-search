@@ -142,6 +142,36 @@ test("DNS answers that point at private or mapped addresses are rejected", async
   );
 });
 
+test("B2B grade is capped when most crawled pages are blocked", () => {
+  const stubSource = (blocked: boolean) => ({
+    url: blocked ? "https://blocked.example/a" : "https://ok.example/b",
+    title: blocked ? "Just a moment…" : "Strona firmy",
+    description: "",
+    markdown: blocked ? "Just a moment" : "x ".repeat(120),
+    textPreview: "",
+    crawlOutcome: blocked ? ("blocked" as const) : ("ok" as const),
+    links: blocked ? [] : [{ href: "https://ok.example/c", text: "c", external: false }],
+    media: [],
+    structured: blocked ? [] : [{ key: "title", value: "Firma", source: "spectra" }],
+    patterns: blocked ? [] : [{ label: "list", items: ["a", "b", "c"], confidence: 0.8 }],
+    interactive: [],
+    mobile: { hasAppLinks: false, isMobileOptimized: false },
+    wordCount: blocked ? 5 : 220,
+    statusCode: blocked ? 403 : 200,
+    contentType: "text/html",
+    engines: [],
+    fetchedAt: new Date().toISOString(),
+  });
+  const scored = scoreEffectiveness({
+    hits: [{ title: "A", url: "https://example.com", snippet: "s", source: "serpapi" }],
+    sources: [stubSource(true), stubSource(true), stubSource(false)],
+    resolvedMode: "search",
+    businessDiscovery: true,
+  });
+  assert.notEqual(scored.grade, "A");
+  assert.ok(scored.factors.some((f) => /zablokowan/i.test(f.detail) || f.label === "Jakość B2B"));
+});
+
 test("word overlap does not change the collection score and is not called verification", () => {
   const base = {
     hits: [{ title: "A", url: "https://example.com", snippet: "", source: "wikipedia-pl" }],

@@ -35,7 +35,9 @@ import {
   buildCompanyLeads,
   guessCompanyName,
   isBusinessDiscoveryQuery,
+  isExplicitCompanyNameQuery,
   mergeRegistryIntoLeads,
+  registryIdsFromHits,
 } from "./company-query.ts";
 import { classifyCrawlOutcome, isUsableSource } from "./crawl-quality.ts";
 import type { CrawlOutcome } from "./types.ts";
@@ -62,7 +64,7 @@ import {
   resilientGet,
   type HttpResult,
 } from "./http.ts";
-import { clampPages, LIMITS, synthesisAbortMs } from "./limits.ts";
+import { clampPages, crawlLoopGuards, LIMITS, synthesisAbortMs } from "./limits.ts";
 import { resolveMode } from "./mode.ts";
 import { canonicalUrl, selectDiverse } from "./rank.ts";
 import type {
@@ -740,6 +742,7 @@ export async function runSpectra(
         krs: input.krs,
         nip: input.nip,
         companyName: input.company || undefined,
+        searchByName: Boolean(input.company) && isExplicitCompanyNameQuery(input.company),
         fetchImpl: ctx.fetchImpl,
       });
     }
@@ -924,6 +927,8 @@ export async function runSpectra(
   const sources: SourceResult[] = [];
   const pageRuns: EngineRun[] = [];
   const usableSources = () => sources.filter(isUsableSource).length;
+  const { maxSourceRows, maxCrawlIterations } = crawlLoopGuards(resolved, targetPages, pageBudget);
+  let crawlIterations = 0;
 
   const enqueueMoreHits = () => {
     const pool = isBusinessDiscoveryQuery(query)
@@ -935,12 +940,20 @@ export async function runSpectra(
     }
   };
 
-  while (queue.length && usableSources() < targetPages && Date.now() < deadline - 2_000) {
+  while (
+    queue.length &&
+    usableSources() < targetPages &&
+    sources.length < maxSourceRows &&
+    crawlIterations < maxCrawlIterations &&
+    Date.now() < deadline - 2_000
+  ) {
+    crawlIterations += 1;
     const batch: string[] = [];
     while (
       queue.length &&
       batch.length < LIMITS.scrapeConcurrency &&
-      usableSources() + batch.length < targetPages
+      usableSources() + batch.length < targetPages &&
+      sources.length + batch.length < maxSourceRows
     ) {
       batch.push(queue.shift()!);
     }
@@ -988,16 +1001,16 @@ export async function runSpectra(
   let searchRegistry: KrsRegistry | null = null;
 
   if (resolved === "search" && isBusinessDiscoveryQuery(query) && timeLeft(ctx) > 5_000) {
-    const blob = hits.map((hit) => `${hit.title}\n${hit.snippet}`).join("\n").slice(0, 40_000);
-    const ids = extractRegistryIds(blob);
+    const ids = registryIdsFromHits(hits);
     const companyName = guessCompanyName(query, hits);
+    const searchByName = Boolean(companyName) && isExplicitCompanyNameQuery(query);
     try {
       searchRegistry = await resolveCapexRegistry({
         krs: ids.krs,
         nip: ids.nip,
         companyName,
+        searchByName,
         fetchImpl: ctx.fetchImpl,
-        timeoutMs: 6_000,
       });
       companyLeads = mergeRegistryIntoLeads(companyLeads, searchRegistry);
       const krsRow = krsDiscoveryStatus(searchRegistry);
@@ -1008,7 +1021,7 @@ export async function runSpectra(
         hits: searchRegistry.people.length,
         durationMs: 0,
         message: searchRegistry.krs
-          ? `${krsRow.message}${companyName && !ids.krs ? " · wyszukiwanie po nazwie" : ""}`
+          ? `${krsRow.message}${searchByName && !ids.krs ? " · wyszukiwanie po nazwie" : ""}`
           : krsRow.message,
       });
     } catch {
