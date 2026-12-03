@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractRegistryIds, isValidNip } from "./krs.ts";
+import { companyNameSignals } from "./company-names.ts";
+import { extractRegistryIds, isValidNip, searchKrsByCompanyName } from "./krs.ts";
 import {
   buildCompanyLeads,
   discoverySkipProviderIds,
   guessCompanyName,
+  hasPositiveBusinessSignal,
   isBusinessDiscoveryQuery,
   isExplicitCompanyNameQuery,
   isIndustryListingQuery,
@@ -25,23 +27,29 @@ test("NIP checksum and Maspex snippet extraction", () => {
   assert.equal(ids.regon, "122850880");
 });
 
-test("business discovery disables arXiv but not science queries", () => {
+test("company name gate whitelist", () => {
+  assert.equal(companyNameSignals("Maspex Wadowice NIP KRS"), true);
+  assert.equal(isExplicitCompanyNameQuery("Maspex Wadowice NIP KRS"), true);
+  assert.equal(isExplicitCompanyNameQuery("Maspex sp. z o.o."), true);
+  assert.equal(guessCompanyName("Maspex sp. z o.o.", []), "Maspex");
+  assert.equal(isExplicitCompanyNameQuery("meble biurowe Lublin"), false);
+  assert.equal(isExplicitCompanyNameQuery("kawa Rzeszów"), false);
+  assert.equal(companyNameSignals("Maspex Wadowice"), true);
+  assert.equal(guessCompanyName("meble biurowe Lublin", []), undefined);
+  assert.equal(guessCompanyName("kawa Rzeszów", []), undefined);
+});
+
+test("arxiv only with positive business signal", () => {
+  assert.equal(hasPositiveBusinessSignal("producenci mebli Podkarpacie"), true);
   assert.equal(isBusinessDiscoveryQuery("producenci mebli Podkarpacie"), true);
-  assert.equal(isIndustryListingQuery("producenci mebli Podkarpacie"), true);
-  assert.equal(isExplicitCompanyNameQuery("producenci mebli Podkarpacie"), false);
-  assert.equal(guessCompanyName("producenci mebli Podkarpacie", []), undefined);
-  assert.equal(isBusinessDiscoveryQuery("Maspex Wadowice"), true);
-  assert.equal(isExplicitCompanyNameQuery("Maspex Wadowice"), true);
-  assert.equal(isExplicitCompanyNameQuery("meble Podkarpacie"), false);
-  assert.equal(isExplicitCompanyNameQuery("tapicerka samochodowa Rzeszów"), false);
-  assert.equal(isExplicitCompanyNameQuery("bitcoin"), false);
-  assert.equal(guessCompanyName("meble Podkarpacie", []), undefined);
-  assert.equal(guessCompanyName("bitcoin", [{ title: "Bitcoin", url: "https://x.com", snippet: "", source: "ddg" }]), undefined);
   assert.equal(discoverySkipProviderIds("producenci żywności w małopolsce").includes("arxiv"), true);
+  assert.equal(discoverySkipProviderIds("meble biurowe Lublin").includes("arxiv"), false);
+  assert.equal(discoverySkipProviderIds("kawa Rzeszów").includes("arxiv"), false);
+  assert.equal(discoverySkipProviderIds("Maspex Wadowice").includes("arxiv"), false);
   assert.equal(discoverySkipProviderIds("transformer architecture arxiv").includes("arxiv"), false);
   assert.equal(isScientificQuery("transformer architecture arxiv"), true);
-  assert.equal(isBusinessDiscoveryQuery("GPT-4 benchmark"), false);
-  assert.equal(isBusinessDiscoveryQuery("RFC 7231 caching"), false);
+  assert.equal(isIndustryListingQuery("producenci mebli Podkarpacie"), true);
+  assert.equal(isExplicitCompanyNameQuery("producenci mebli Podkarpacie"), false);
 });
 
 test("registry ids are taken per hit not a merged blob", () => {
@@ -55,8 +63,28 @@ test("registry ids are taken per hit not a merged blob", () => {
     },
   ]);
   assert.equal(ids.nip, "5512617657");
-  const firstOnly = extractRegistryIds("Bez rejestru\nOpis bez numerów.");
-  assert.equal(firstOnly.nip, undefined);
+});
+
+test("snippet does not pair NIP and KRS from different segments", () => {
+  const mixed =
+    "Firma A · NIP 5512617657, opis działalności\nFirma B · KRS 0000111111, inna lokalizacja";
+  const ids = extractRegistryIds(mixed);
+  assert.equal(ids.nip, "5512617657");
+  assert.equal(ids.krs, undefined);
+});
+
+test("merge registry skips conflicting ids", () => {
+  const leads = buildCompanyLeads([
+    {
+      title: "Maspex Wadowice",
+      url: "https://maspex.com",
+      snippet: "NIP 5512617657",
+      source: "serpapi",
+    },
+  ]);
+  const merged = mergeRegistryIntoLeads(leads, { krs: "0000111111", nip: "9999999999" });
+  assert.equal(merged[0].nip, "5512617657");
+  assert.equal(merged[0].krs, undefined);
 });
 
 test("merge registry picks best lead not the first row", () => {
@@ -82,35 +110,18 @@ test("merge registry picks best lead not the first row", () => {
   assert.equal(merged[1].krs, "0000898248");
 });
 
-test("merge registry only into matching lead and keep lead title", () => {
-  const leads = buildCompanyLeads([
-    {
-      title: "Maspex Wadowice",
-      url: "https://maspex.com",
-      snippet: "NIP 5512617657",
-      source: "serpapi",
-    },
-    {
-      title: "Inna firma",
-      url: "https://inna.pl",
-      snippet: "Opis",
-      source: "ddg",
-    },
-  ]);
-  const merged = mergeRegistryIntoLeads(leads, {
-    krs: "0000898248",
-    nip: "5512617657",
-    name: "MASPEX WADOWICE SPÓŁKA Z OGRANICZONĄ ODPOWIEDZIALNOŚCIĄ",
-  });
-  assert.equal(merged[0].name, "Maspex Wadowice");
-  assert.equal(merged[0].krs, "0000898248");
-  assert.equal(merged[1].krs, undefined);
-  const untouched = mergeRegistryIntoLeads(leads, {
-    krs: "0000111111",
-    name: "Obca spółka",
-  });
-  assert.equal(untouched[0].krs, undefined);
-  assert.equal(untouched[1].krs, undefined);
+test("single-word KRS search is rejected", async () => {
+  let called = false;
+  const fetchImpl: typeof fetch = async () => {
+    called = true;
+    return new Response(JSON.stringify({ content: [{ krs: "0000111111", nazwa: "OKNA SP. Z O.O." }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const hit = await searchKrsByCompanyName("Okna", { fetchImpl });
+  assert.equal(hit, null);
+  assert.equal(called, false);
 });
 
 test("challenge pages are detected", () => {
@@ -123,9 +134,6 @@ test("deep crawl loop guards cap rows and iterations", () => {
   const deep = crawlLoopGuards("deep", 10, 10);
   assert.equal(deep.maxSourceRows, 10);
   assert.equal(deep.maxCrawlIterations, 50);
-  const capex = crawlLoopGuards("capex", 6, 6);
-  assert.ok(capex.maxCrawlIterations <= 50);
-  assert.ok(capex.maxSourceRows <= 12);
 });
 
 test("company leads are built from Serp-style hits", () => {

@@ -93,7 +93,7 @@ test("KRS search by company name picks best match", async () => {
       { status: 200, headers: { "content-type": "application/json" } },
     );
   };
-  const hit = await searchKrsByCompanyName("Maspex", { fetchImpl });
+  const hit = await searchKrsByCompanyName("Maspex sp. z o.o.", { fetchImpl });
   assert.equal(hit?.krs, "0000898248");
   assert.match(hit?.name ?? "", /Maspex/i);
 });

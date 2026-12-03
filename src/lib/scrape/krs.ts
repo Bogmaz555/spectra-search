@@ -1,4 +1,5 @@
 import type { CapexPerson } from "./capex.ts";
+import { LEGAL_FORM_RE, stripLegalFormForSearch } from "./company-names.ts";
 import { CHROME_UA, SPECTRA_UA } from "./http.ts";
 import { getMfVatWlSearchNipPrefixes } from "./mf-vat-wl.ts";
 import type { SourceResult } from "./types.ts";
@@ -124,28 +125,42 @@ function extractRegistryIdsFromChunk(chunk: string): {
   };
 }
 
-/** Labeled KRS / NIP / REGON within one snippet chunk — never mix NIP firmy A z KRS firmy B. */
+/** NIP i KRS tylko w jednym segmencie (to samo „zdanie” / wiersz listy). */
 export function extractRegistryIds(text: string): {
   krs?: string;
   nip?: string;
   regon?: string;
 } {
   const sample = text.slice(0, 80_000);
-  const lines = sample.split(/\n+/);
-  for (const line of lines) {
-    const ids = extractRegistryIdsFromChunk(line);
-    if (ids.nip && ids.krs) return ids;
+  for (const line of sample.split(/\n+/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/\bNIP\b/i.test(trimmed) && /\bKRS\b/i.test(trimmed)) {
+      const ids = extractRegistryIdsFromChunk(trimmed);
+      if (ids.nip && ids.krs) return ids;
+    }
+    const sentenceParts = trimmed.split(/(?<=[.!?;])\s+/);
+    for (const sentence of sentenceParts) {
+      if (/\bNIP\b/i.test(sentence) && /\bKRS\b/i.test(sentence)) {
+        const ids = extractRegistryIdsFromChunk(sentence);
+        if (ids.nip && ids.krs) return ids;
+      }
+      const segs = sentence.split(/\s*[·•|]\s*/);
+      for (const seg of segs) {
+        const part = seg.trim();
+        if (part.length < 3) continue;
+        const ids = extractRegistryIdsFromChunk(part);
+        if (ids.nip && ids.krs) return ids;
+      }
+      for (const seg of segs) {
+        const part = seg.trim();
+        if (part.length < 3) continue;
+        const ids = extractRegistryIdsFromChunk(part);
+        if (ids.krs || ids.nip || ids.regon) return ids;
+      }
+    }
   }
-  for (const line of lines) {
-    const ids = extractRegistryIdsFromChunk(line);
-    if (ids.krs || ids.nip || ids.regon) return ids;
-  }
-  const byPipe = sample.split(/\s*\|\s*/);
-  for (const chunk of byPipe) {
-    const ids = extractRegistryIdsFromChunk(chunk);
-    if (ids.krs || ids.nip || ids.regon) return ids;
-  }
-  return extractRegistryIdsFromChunk(sample.slice(0, 600));
+  return {};
 }
 
 export interface KrsSearchHit {
@@ -169,6 +184,15 @@ export const KRS_TOKEN_STOP = new Set(
     "oo",
     "sa",
     "s",
+    "spolka",
+    "spółka",
+    "ograniczona",
+    "ograniczoną",
+    "odpowiedzialnoscia",
+    "odpowiedzialnością",
+    "akcyjna",
+    "komandytowa",
+    "jawna",
     "uslugi",
     "usługi",
     "handel",
@@ -191,11 +215,16 @@ export const KRS_TOKEN_STOP = new Set(
     "krakow",
     "kraków",
     "wadowice",
+    "lublin",
     "tapicerka",
     "samochodowa",
     "samochodowej",
+    "kawa",
+    "okna",
   ].map((w) => w.toLowerCase()),
 );
+
+export const KRS_MIN_MATCH_SCORE = 0.45;
 
 export function significantTokens(text: string): string[] {
   return text
@@ -215,16 +244,28 @@ export function tokenOverlap(a: string, b: string): number {
 
 /** Score 0–1 for KRS search-by-name; 0 = no match (insufficient distinctive tokens). */
 export function krsNameMatchScore(query: string, label: string): number {
-  const q = query.trim().toLowerCase();
+  const raw = query.trim();
+  const core = stripLegalFormForSearch(raw).toLowerCase();
   const labelNorm = label.trim().toLowerCase();
-  if (!q || !labelNorm) return 0;
-  if (q.length >= 4 && labelNorm.includes(q)) return 1;
-  if (labelNorm.length >= 4 && q.includes(labelNorm)) return 1;
-  const tq = significantTokens(query);
+  if (!core || !labelNorm) return 0;
+
+  const hasLegal = LEGAL_FORM_RE.test(raw);
+  const sig = significantTokens(core);
+  const words = core.split(/\s+/).filter((t) => t.length > 1);
+
+  if (words.length >= 2 && core.length >= 4 && labelNorm.includes(core)) return 1;
+  if (hasLegal && sig.length >= 1 && sig[0]!.length >= 3 && labelNorm.includes(sig[0]!)) return 0.95;
+
+  if (sig.length < 2) {
+    if (!hasLegal) return 0;
+    if (sig.length === 1 && labelNorm.includes(sig[0]!)) return 0.55;
+    return 0;
+  }
+
   const tl = new Set(significantTokens(label));
-  if (!tq.length || !tl.size) return 0;
-  const shared = tq.filter((t) => tl.has(t));
-  if (shared.length >= 2) return shared.length / tq.length;
+  if (!tl.size) return 0;
+  const shared = sig.filter((t) => tl.has(t));
+  if (shared.length >= 2) return shared.length / sig.length;
   return 0;
 }
 
@@ -233,8 +274,14 @@ export async function searchKrsByCompanyName(
   name: string,
   opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
 ): Promise<KrsSearchHit | null> {
-  const query = name.trim();
-  if (query.length < 3) return null;
+  const query = stripLegalFormForSearch(name.trim());
+  if (query.length < 2) return null;
+
+  const sig = significantTokens(query);
+  const hasLegal = LEGAL_FORM_RE.test(name);
+  const wordCount = query.split(/\s+/).filter(Boolean).length;
+  if (wordCount < 2 && sig.length < 2 && !hasLegal) return null;
+
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = Math.min(opts.timeoutMs ?? KRS_NAME_SEARCH_TIMEOUT_MS, KRS_NAME_SEARCH_TIMEOUT_MS);
   try {
@@ -274,7 +321,7 @@ export async function searchKrsByCompanyName(
       const krs = row.krs ? normalizeKrs(String(row.krs)) : null;
       const label = row.nazwa?.trim();
       if (!krs || !label) continue;
-      const score = krsNameMatchScore(query, label);
+      const score = krsNameMatchScore(name.trim(), label);
       const hit: KrsSearchHit = {
         krs,
         name: label,
@@ -289,7 +336,7 @@ export async function searchKrsByCompanyName(
         ties += 1;
       }
     }
-    if (!best || bestScore <= 0 || ties > 1) return null;
+    if (!best || bestScore < KRS_MIN_MATCH_SCORE || ties > 1) return null;
     return best;
   } catch {
     return null;
