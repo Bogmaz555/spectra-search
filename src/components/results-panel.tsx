@@ -78,6 +78,57 @@ export function ResultsPanel({ result }: { result: SpectraResult }) {
         </section>
       ) : null}
 
+      {result.companyLeads.length > 0 ? (
+        <section className="rounded-[var(--radius-xl)] border border-border bg-surface/70 p-4 sm:p-5">
+          <h2 className="mb-1 text-sm font-semibold text-fg">Firmy z wyszukiwania</h2>
+          <p className="mb-3 text-xs text-fg-subtle">
+            Z snippetów Google i innych źródeł discovery — przed oceną zebrania materiału.
+          </p>
+          <ul className="space-y-2">
+            {result.companyLeads.map((lead) => (
+              <li
+                key={`${lead.name}-${lead.url ?? lead.krs ?? lead.nip}`}
+                className="rounded-[var(--radius-lg)] border border-border/80 bg-bg-elevated px-3 py-2.5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-fg">{lead.name}</p>
+                    {lead.url ? (
+                      <a
+                        href={lead.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mt-0.5 block truncate font-mono text-[11px] text-signal hover:underline"
+                      >
+                        {lead.url}
+                      </a>
+                    ) : null}
+                    <p className="mt-1 line-clamp-2 text-xs text-fg-muted">{lead.snippet}</p>
+                  </div>
+                  <div className="flex shrink-0 flex-col items-end gap-1 text-right">
+                    <Badge variant="default" className="max-w-[10rem] truncate">
+                      {lead.source}
+                    </Badge>
+                    {lead.city || lead.region ? (
+                      <span className="text-[11px] text-fg-subtle">
+                        {[lead.city, lead.region].filter(Boolean).join(" · ")}
+                      </span>
+                    ) : null}
+                    {lead.nip || lead.krs ? (
+                      <span className="font-mono text-[11px] text-fg-muted">
+                        {[lead.nip ? `NIP ${lead.nip}` : "", lead.krs ? `KRS ${lead.krs}` : ""]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
       <section className="rounded-[var(--radius-xl)] border border-border bg-surface/70 p-5 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
@@ -148,7 +199,7 @@ export function ResultsPanel({ result }: { result: SpectraResult }) {
             </section>
           )}
 
-          {result.hits.length > 0 && (
+          {result.hits.length > 0 && result.companyLeads.length === 0 && (
             <section className="rounded-[var(--radius-xl)] border border-border bg-surface/60 p-4 sm:p-5">
               <h3 className="mb-3 text-sm font-semibold text-fg">Wyniki discovery</h3>
               <ul className="space-y-2">
@@ -277,9 +328,16 @@ function SourceCard({ source, index }: { source: SourceResult; index: number }) 
               <ExternalLink className="h-3 w-3" />
             </a>
           </div>
-          <Badge variant={source.statusCode && source.statusCode < 400 ? "success" : "warn"}>
-            HTTP {source.statusCode || "—"}
-          </Badge>
+          <div className="flex flex-wrap gap-2">
+            {source.crawlOutcome === "blocked" ? (
+              <Badge variant="warn">zablokowana</Badge>
+            ) : source.crawlOutcome === "thin" ? (
+              <Badge variant="default">cienka / JS</Badge>
+            ) : null}
+            <Badge variant={source.statusCode && source.statusCode < 400 ? "success" : "warn"}>
+              HTTP {source.statusCode || "—"}
+            </Badge>
+          </div>
         </div>
         {source.description && <p className="mt-2 text-sm text-fg-muted">{source.description}</p>}
       </div>

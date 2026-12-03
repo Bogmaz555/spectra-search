@@ -234,6 +234,7 @@ Disallow: /secret
   assert.equal(robotsDisallows(robots, "/secret", "otherbot"), false);
   assert.equal(looksBlocked(403, "<html>ok</html>"), true);
   assert.equal(looksBlocked(200, "<html>Just a moment while we check your browser</html>"), true);
+  assert.equal(looksBlocked(200, "<html>Vercel Security Checkpoint</html>"), true);
   assert.equal(looksBlocked(200, "<html><title>Docs</title><p>hello</p></html>"), false);
 });
 

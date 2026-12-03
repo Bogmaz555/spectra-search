@@ -1,5 +1,5 @@
 import type { CapexPerson } from "./capex.ts";
-import { SPECTRA_UA } from "./http.ts";
+import { CHROME_UA, SPECTRA_UA } from "./http.ts";
 import { getMfVatWlSearchNipPrefixes } from "./mf-vat-wl.ts";
 import type { SourceResult } from "./types.ts";
 
@@ -12,7 +12,9 @@ export const CEIDG_LIMIT_NOTE =
   "CEIDG: nie odpytujemy. Odczyt działalności osoby fizycznej (JDG) wymaga tokenu Biznes.gov.pl i osobnego OK. Sam NIP bez numeru KRS nie wciąga zarządu.";
 
 const KRS_ORIGIN = "https://api-krs.ms.gov.pl/api/krs/OdpisAktualny";
+const KRS_SEARCH_URL = "https://wyszukiwarka-krs.ms.gov.pl/api/wyszukiwarka/krs";
 const NIP_WEIGHTS = [6, 5, 7, 2, 3, 4, 5, 6, 7];
+const KRS_NAME_SEARCH_TIMEOUT_MS = 6_000;
 
 export interface KrsRegistry {
   krs?: string;
@@ -69,13 +71,26 @@ export function normalizeNip(raw: string): string | null {
   return digits;
 }
 
-/** Labeled KRS / NIP only. Bare 10-digit strings in page text are too noisy. */
-export function extractRegistryIds(text: string): { krs?: string; nip?: string } {
+export function normalizeRegon(raw: string): string | null {
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length === 9 || digits.length === 14) return digits;
+  if (digits.length === 11) return null;
+  return null;
+}
+
+/** Labeled KRS / NIP / REGON; bare 10-digit NIP only in short snippet-like text. */
+export function extractRegistryIds(text: string): {
+  krs?: string;
+  nip?: string;
+  regon?: string;
+} {
   const sample = text.slice(0, 80_000);
   let krs: string | undefined;
   let nip: string | undefined;
+  let regon: string | undefined;
   const krsRe = /\bKRS[:\s.-]*(\d{1,10})\b/gi;
   const nipRe = /\bNIP[:\s.-]*(\d{3})[-\s]?(\d{3})[-\s]?(\d{2})[-\s]?(\d{2})\b/gi;
+  const regonRe = /\bREGON[:\s.-]*(\d{9,14})\b/gi;
   let match: RegExpExecArray | null;
   while ((match = krsRe.exec(sample))) {
     const normalized = normalizeKrs(match[1] ?? "");
@@ -91,10 +106,120 @@ export function extractRegistryIds(text: string): { krs?: string; nip?: string }
       break;
     }
   }
+  while ((match = regonRe.exec(sample))) {
+    const normalized = normalizeRegon(match[1] ?? "");
+    if (normalized) {
+      regon = normalized;
+      break;
+    }
+  }
+  if (!nip && sample.length <= 2_000) {
+    const bare = sample.match(/\b(\d{3})[-\s]?(\d{3})[-\s]?(\d{2})[-\s]?(\d{2})\b/);
+    if (bare) {
+      const candidate = normalizeNip(`${bare[1]}${bare[2]}${bare[3]}${bare[4]}`);
+      if (candidate) nip = candidate;
+    }
+  }
   return {
     ...(krs ? { krs } : {}),
     ...(nip ? { nip } : {}),
+    ...(regon ? { regon } : {}),
   };
+}
+
+export interface KrsSearchHit {
+  krs: string;
+  name: string;
+  miejscowosc?: string;
+  rejestr?: string;
+}
+
+function tokenOverlap(a: string, b: string): number {
+  const ta = new Set(
+    a
+      .toLowerCase()
+      .split(/[^\p{L}\d]+/u)
+      .filter((t) => t.length > 2),
+  );
+  const tb = new Set(
+    b
+      .toLowerCase()
+      .split(/[^\p{L}\d]+/u)
+      .filter((t) => t.length > 2),
+  );
+  if (!ta.size || !tb.size) return 0;
+  let shared = 0;
+  for (const t of ta) if (tb.has(t)) shared += 1;
+  return shared / Math.max(ta.size, tb.size);
+}
+
+/** Public KRS search UI API (may return 403 from some datacenters — fail open). */
+export async function searchKrsByCompanyName(
+  name: string,
+  opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<KrsSearchHit | null> {
+  const query = name.trim();
+  if (query.length < 3) return null;
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const timeoutMs = Math.min(opts.timeoutMs ?? KRS_NAME_SEARCH_TIMEOUT_MS, KRS_NAME_SEARCH_TIMEOUT_MS);
+  try {
+    const res = await fetchImpl(KRS_SEARCH_URL, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": CHROME_UA,
+      },
+      body: JSON.stringify({
+        rejestr: "P",
+        nazwa: query.slice(0, 120),
+        nip: null,
+        krs: null,
+        regon: null,
+        wojewodztwo: null,
+        powiat: null,
+        gmina: null,
+        miejscowosc: null,
+        page: 0,
+        size: 5,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 403 || res.status === 503) return null;
+    if (!res.ok) return null;
+    const body = (await res.json()) as {
+      content?: { krs?: string; nazwa?: string; miejscowosc?: string; rejestr?: string }[];
+    };
+    const rows = body.content ?? [];
+    if (!rows.length) return null;
+    let best: KrsSearchHit | null = null;
+    let bestScore = 0;
+    for (const row of rows) {
+      const krs = row.krs ? normalizeKrs(String(row.krs)) : null;
+      const label = row.nazwa?.trim();
+      if (!krs || !label) continue;
+      const score = tokenOverlap(query, label);
+      const hit: KrsSearchHit = {
+        krs,
+        name: label,
+        ...(row.miejscowosc ? { miejscowosc: row.miejscowosc } : {}),
+        ...(row.rejestr ? { rejestr: row.rejestr } : {}),
+      };
+      if (score > bestScore) {
+        best = hit;
+        bestScore = score;
+      }
+    }
+    return best ?? (rows[0]?.krs && rows[0]?.nazwa
+      ? {
+          krs: normalizeKrs(String(rows[0].krs))!,
+          name: String(rows[0].nazwa),
+          ...(rows[0].miejscowosc ? { miejscowosc: rows[0].miejscowosc } : {}),
+        }
+      : null);
+  } catch {
+    return null;
+  }
 }
 
 export function warsawDate(now = new Date()): string {
@@ -290,6 +415,7 @@ export function krsDiscoveryStatus(registry: KrsRegistry | null | undefined): {
 export async function resolveCapexRegistry(input: {
   krs?: string;
   nip?: string;
+  companyName?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   now?: Date;
@@ -301,7 +427,15 @@ export async function resolveCapexRegistry(input: {
   let note: string | undefined;
   let whitelistName: string | undefined;
 
-  if (!krs && !nip) return { people: [] };
+  if (!krs && input.companyName?.trim()) {
+    const found = await searchKrsByCompanyName(input.companyName, { fetchImpl, timeoutMs });
+    if (found) {
+      krs = found.krs;
+      whitelistName = found.name;
+    }
+  }
+
+  if (!krs && !nip) return { people: [], name: whitelistName, note: whitelistName ? undefined : note };
 
   if (!krs && nip) {
     const resolved = await krsFromNip(nip, { fetchImpl, timeoutMs, now: input.now });

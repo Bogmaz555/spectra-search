@@ -32,6 +32,14 @@ import {
   type CapexInput,
 } from "./capex.ts";
 import {
+  buildCompanyLeads,
+  guessCompanyName,
+  isBusinessDiscoveryQuery,
+  mergeRegistryIntoLeads,
+} from "./company-query.ts";
+import { classifyCrawlOutcome, isUsableSource } from "./crawl-quality.ts";
+import type { CrawlOutcome } from "./types.ts";
+import {
   extractRegistryIds,
   krsDiscoveryStatus,
   krsSourceResult,
@@ -549,7 +557,7 @@ async function scrapeOne(rawUrl: string, ctx: ScrapeCtx): Promise<SourceResult> 
     ),
   ];
 
-  return {
+  const baseResult = {
     url: finalUrl,
     title,
     description,
@@ -567,6 +575,17 @@ async function scrapeOne(rawUrl: string, ctx: ScrapeCtx): Promise<SourceResult> 
     engines: runs,
     fetchedAt: started,
   };
+  let crawlOutcome: CrawlOutcome;
+  if (fetched.robotsBlocked) crawlOutcome = "error";
+  else if (fetched.blocked || !fetched.ok) crawlOutcome = "blocked";
+  else crawlOutcome = classifyCrawlOutcome(baseResult);
+
+  if (crawlOutcome === "blocked" && (title === finalUrl || !title)) {
+    title = "Zablokowana strona";
+    baseResult.title = title;
+  }
+
+  return { ...baseResult, crawlOutcome };
 }
 
 function buildSummary(
@@ -716,10 +735,11 @@ export async function runSpectra(
     capexInput = parseCapexInput(query);
     const input = capexInput;
     capexKrsStarted = Date.now();
-    if (input.krs || input.nip) {
+    if (input.krs || input.nip || input.company) {
       capexRegistryTask = resolveCapexRegistry({
         krs: input.krs,
         nip: input.nip,
+        companyName: input.company || undefined,
         fetchImpl: ctx.fetchImpl,
       });
     }
@@ -877,8 +897,11 @@ export async function runSpectra(
     const found = await runDiscovery(query, { env, fetchImpl: ctx.fetchImpl, serpapiBudget });
     hits = found.hits;
     discovery = found.runs;
+    const crawlHits = isBusinessDiscoveryQuery(query)
+      ? hits.filter((hit) => !/arxiv\.org/i.test(hit.url))
+      : hits;
     const seed = resolved === "deep" ? Math.min(LIMITS.deepSeedPages, targetPages) : targetPages;
-    enqueue(selectDiverse(hits, seed, 2).map((hit) => hit.url));
+    enqueue(selectDiverse(crawlHits, seed, 2).map((hit) => hit.url));
   }
 
   if (hasSerpapiKey(env) || serpapiBudget.used > 0) {
@@ -900,13 +923,24 @@ export async function runSpectra(
 
   const sources: SourceResult[] = [];
   const pageRuns: EngineRun[] = [];
+  const usableSources = () => sources.filter(isUsableSource).length;
 
-  while (queue.length && sources.length < targetPages && Date.now() < deadline - 2_000) {
+  const enqueueMoreHits = () => {
+    const pool = isBusinessDiscoveryQuery(query)
+      ? hits.filter((hit) => !/arxiv\.org/i.test(hit.url))
+      : hits;
+  for (const hit of pool) {
+      if (usableSources() + queue.length >= targetPages * 2) break;
+      enqueue([hit.url]);
+    }
+  };
+
+  while (queue.length && usableSources() < targetPages && Date.now() < deadline - 2_000) {
     const batch: string[] = [];
     while (
       queue.length &&
       batch.length < LIMITS.scrapeConcurrency &&
-      sources.length + batch.length < targetPages
+      usableSources() + batch.length < targetPages
     ) {
       batch.push(queue.shift()!);
     }
@@ -915,7 +949,7 @@ export async function runSpectra(
     for (const source of scraped) {
       sources.push(source);
       pageRuns.push(...source.engines);
-      if (resolved === "deep" && sources.length < targetPages) {
+      if (resolved === "deep" && usableSources() < targetPages) {
         const follow = selectDiverse(
           source.links.filter((link) => !link.external).map((link) => ({ url: link.href })),
           4,
@@ -923,17 +957,21 @@ export async function runSpectra(
         ).map((link) => link.url);
         enqueue(follow, "follow");
       }
+      if (resolved === "search" && !isUsableSource(source)) {
+        enqueueMoreHits();
+      }
     }
     const thinCorpus =
-      sources.reduce((sum, source) => sum + source.wordCount, 0) < LIMITS.rescueMinWords;
+      sources.filter(isUsableSource).reduce((sum, source) => sum + source.wordCount, 0) <
+      LIMITS.rescueMinWords;
     if (
       resolved === "search" &&
       ctx.stats.followed === 0 &&
       thinCorpus &&
       timeLeft(ctx) > 8_000 &&
-      sources.length < targetPages
+      usableSources() < targetPages
     ) {
-      let room = Math.min(LIMITS.rescuePages, targetPages - sources.length);
+      let room = Math.min(LIMITS.rescuePages, targetPages - usableSources());
       for (const source of sources) {
         if (room <= 0) break;
         const internal = source.links
@@ -944,8 +982,38 @@ export async function runSpectra(
       }
       if (queue.length) continue;
     }
-    // CapEx drains company paths and publisher URLs. It does not follow internal links.
-    if (resolved !== "deep" && resolved !== "capex") break;
+  }
+
+  let companyLeads = buildCompanyLeads(hits);
+  let searchRegistry: KrsRegistry | null = null;
+
+  if (resolved === "search" && isBusinessDiscoveryQuery(query) && timeLeft(ctx) > 5_000) {
+    const blob = hits.map((hit) => `${hit.title}\n${hit.snippet}`).join("\n").slice(0, 40_000);
+    const ids = extractRegistryIds(blob);
+    const companyName = guessCompanyName(query, hits);
+    try {
+      searchRegistry = await resolveCapexRegistry({
+        krs: ids.krs,
+        nip: ids.nip,
+        companyName,
+        fetchImpl: ctx.fetchImpl,
+        timeoutMs: 6_000,
+      });
+      companyLeads = mergeRegistryIntoLeads(companyLeads, searchRegistry);
+      const krsRow = krsDiscoveryStatus(searchRegistry);
+      discovery.push({
+        id: "krs",
+        label: "KRS (api-krs.ms.gov.pl)",
+        status: krsRow.status,
+        hits: searchRegistry.people.length,
+        durationMs: 0,
+        message: searchRegistry.krs
+          ? `${krsRow.message}${companyName && !ids.krs ? " · wyszukiwanie po nazwie" : ""}`
+          : krsRow.message,
+      });
+    } catch {
+      /* registry is optional in search */
+    }
   }
 
   if (resolved === "capex" && capexInput) {
@@ -1052,11 +1120,16 @@ export async function runSpectra(
 
   const corpus = sources.map((source) => `${source.title}\n${source.markdown}`).join("\n");
   const coverage = queryCoverage(query, corpus);
+  if (companyLeads.length && capexRegistry) {
+    companyLeads = mergeRegistryIntoLeads(companyLeads, capexRegistry);
+  }
+
   const effectiveness = scoreEffectiveness({
     hits,
     sources,
     resolvedMode: resolved,
     coverage: coverage.ratio,
+    businessDiscovery: isBusinessDiscoveryQuery(query),
   });
   const xai = getXaiStatus();
   let ai: SpectraResult["ai"] = {
@@ -1151,6 +1224,7 @@ export async function runSpectra(
     finishedAt: new Date().toISOString(),
     ai,
     effectiveness,
+    companyLeads,
   };
 }
 

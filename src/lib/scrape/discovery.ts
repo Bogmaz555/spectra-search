@@ -10,6 +10,7 @@ import {
   hasSerpapiKey,
   serpapiSearch,
 } from "./serpapi.ts";
+import { discoverySkipProviderIds } from "./company-query.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -414,10 +415,23 @@ export async function runDiscovery(
   const limit = opts.perSource ?? LIMITS.discoveryPerSource;
   const runs: DiscoveryRun[] = [];
   const groups: { source: string; hits: RankableHit[] }[] = [];
+  const skipIds = new Set(discoverySkipProviderIds(query));
 
   await Promise.all(
     providers.map(async (provider) => {
       const t0 = Date.now();
+      if (skipIds.has(provider.id)) {
+        runs.push({
+          id: provider.id,
+          label: provider.label,
+          status: "skipped",
+          hits: 0,
+          durationMs: 0,
+          message:
+            "Pominięto — zapytanie dotyczy firm, rynku lub branży (arXiv tylko dla zapytań naukowych).",
+        });
+        return;
+      }
       if (provider.envKey && !env[provider.envKey]?.trim()) {
         runs.push({
           id: provider.id,

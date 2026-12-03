@@ -7,6 +7,7 @@ import {
   normalizeKrs,
   parseKrsOdpis,
   resolveCapexRegistry,
+  searchKrsByCompanyName,
   scrubPersonalIds,
   warsawDate,
 } from "./krs.ts";
@@ -68,7 +69,31 @@ test("labeled KRS and NIP are read from page text", () => {
   );
   assert.equal(ids.krs, "0000123456");
   assert.equal(ids.nip, "7740001454");
-  assert.deepEqual(extractRegistryIds("sam numer 7740001454 bez etykiety"), {});
+  assert.equal(extractRegistryIds("sam numer 7740001454 bez etykiety").nip, "7740001454");
+  assert.deepEqual(extractRegistryIds("x".repeat(3000) + " 7740001454 bez etykiety"), {});
+  const maspex = extractRegistryIds("Maspex … NIP 5512617657 … KRS 0000898248");
+  assert.equal(maspex.nip, "5512617657");
+  assert.equal(maspex.krs, "0000898248");
+});
+
+test("KRS search by company name picks best match", async () => {
+  const fetchImpl: typeof fetch = async (input, init) => {
+    assert.equal(String(input), "https://wyszukiwarka-krs.ms.gov.pl/api/wyszukiwarka/krs");
+    const body = JSON.parse(String(init?.body)) as { nazwa?: string };
+    assert.equal(body.nazwa, "Maspex");
+    return new Response(
+      JSON.stringify({
+        content: [
+          { krs: "0000898248", nazwa: "Maspex Wadowice Sp. z o.o.", miejscowosc: "Wadowice" },
+          { krs: "0000111111", nazwa: "Inna firma SA", miejscowosc: "Kraków" },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const hit = await searchKrsByCompanyName("Maspex", { fetchImpl });
+  assert.equal(hit?.krs, "0000898248");
+  assert.match(hit?.name ?? "", /Maspex/i);
 });
 
 test("KRS extract keeps board and proxies and drops PESEL", () => {
