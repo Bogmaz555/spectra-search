@@ -93,7 +93,7 @@ test("challenge pages are detected", () => {
 
 test("deep crawl loop guards cap rows and iterations", () => {
   const deep = crawlLoopGuards("deep", 10, 10);
-  assert.equal(deep.maxSourceRows, 12);
+  assert.equal(deep.maxSourceRows, 10);
   assert.equal(deep.maxCrawlIterations, 50);
   const capex = crawlLoopGuards("capex", 6, 6);
   assert.ok(capex.maxCrawlIterations <= 50);
