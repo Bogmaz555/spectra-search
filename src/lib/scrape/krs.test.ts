@@ -7,6 +7,7 @@ import {
   normalizeKrs,
   parseKrsOdpis,
   resolveCapexRegistry,
+  searchKrsByCompanyName,
   scrubPersonalIds,
   warsawDate,
 } from "./krs.ts";
@@ -58,7 +59,9 @@ const FIXTURE = {
 test("NIP checksum and KRS padding", () => {
   assert.equal(isValidNip("7740001454"), true);
   assert.equal(isValidNip("1234567890"), false);
-  assert.equal(normalizeKrs("28860"), "0000028860");
+  assert.equal(normalizeKrs("28860", { fromKrsContext: true }), "0000028860");
+  assert.equal(normalizeKrs("28860"), null);
+  assert.equal(normalizeKrs("4"), null);
   assert.equal(normalizeKrs("0000000000"), null);
 });
 
@@ -68,7 +71,74 @@ test("labeled KRS and NIP are read from page text", () => {
   );
   assert.equal(ids.krs, "0000123456");
   assert.equal(ids.nip, "7740001454");
-  assert.deepEqual(extractRegistryIds("sam numer 7740001454 bez etykiety"), {});
+  assert.equal(extractRegistryIds("sam numer 7740001454 bez etykiety").nip, undefined);
+  assert.deepEqual(extractRegistryIds("x".repeat(3000) + " 7740001454 bez etykiety"), {});
+  const maspex = extractRegistryIds("Maspex … NIP 5512617657 … KRS 0000898248");
+  assert.equal(maspex.nip, "5512617657");
+  assert.equal(maspex.krs, "0000898248");
+});
+
+test("KRS search by company name picks best match", async () => {
+  const fetchImpl: typeof fetch = async (input, init) => {
+    assert.equal(String(input), "https://wyszukiwarka-krs.ms.gov.pl/api/wyszukiwarka/krs");
+    const body = JSON.parse(String(init?.body)) as { nazwa?: string };
+    assert.equal(body.nazwa, "Maspex");
+    return new Response(
+      JSON.stringify({
+        content: [
+          { krs: "0000898248", nazwa: "Maspex Wadowice Sp. z o.o.", miejscowosc: "Wadowice" },
+          { krs: "0000111111", nazwa: "Inna firma SA", miejscowosc: "Kraków" },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const hit = await searchKrsByCompanyName("Maspex sp. z o.o.", { fetchImpl });
+  assert.equal(hit?.krs, "0000898248");
+  assert.match(hit?.name ?? "", /Maspex/i);
+});
+
+test("KRS search by company name returns null when tokens do not overlap", async () => {
+  const fetchImpl: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        content: [
+          { krs: "0000111111", nazwa: "Zuplty obcy podmiot SA", miejscowosc: "Warszawa" },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  const hit = await searchKrsByCompanyName("XYZ Niespójna Firma", { fetchImpl });
+  assert.equal(hit, null);
+});
+
+test("extractRegistryIds does not merge NIP and KRS from separate list items", () => {
+  const mixed =
+    "Firma A · NIP 5512617657, opis działalności\nFirma B · KRS 0000111111, inna lokalizacja";
+  const ids = extractRegistryIds(mixed);
+  assert.equal(ids.nip, "5512617657");
+  assert.equal(ids.krs, undefined);
+});
+
+test("KRS search tie on equal best score returns null", async () => {
+  const fetchImpl: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        content: [
+          { krs: "0000898248", nazwa: "Maspex Wadowice Sp. z o.o." },
+          { krs: "0000777777", nazwa: "Maspex Food Sp. z o.o." },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  const hit = await searchKrsByCompanyName("Maspex", { fetchImpl });
+  assert.equal(hit, null);
+});
+
+test("KRS search fails open on 403", async () => {
+  const fetchImpl: typeof fetch = async () => new Response("blocked", { status: 403 });
+  const hit = await searchKrsByCompanyName("Maspex", { fetchImpl });
+  assert.equal(hit, null);
 });
 
 test("KRS extract keeps board and proxies and drops PESEL", () => {

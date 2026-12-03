@@ -55,3 +55,18 @@ export function clampPages(n: number | undefined, fallback: number): number {
   if (!Number.isFinite(raw)) return fallback;
   return Math.min(LIMITS.hardMaxPages, Math.max(1, Math.floor(raw)));
 }
+
+/** Hard ceilings for crawl loops (deep / CapEx get stricter iteration caps). */
+export function crawlLoopGuards(
+  resolved: "search" | "deep" | "capex" | "url",
+  targetPages: number,
+  pageBudget: number,
+): { maxSourceRows: number; maxCrawlIterations: number } {
+  const maxSourceRows =
+    resolved === "url" ? 1 : Math.min(LIMITS.hardMaxPages, Math.max(targetPages, pageBudget));
+  const maxCrawlIterations =
+    resolved === "deep" || resolved === "capex"
+      ? Math.max(targetPages * 5, 20)
+      : Math.max(targetPages * 8, 24);
+  return { maxSourceRows, maxCrawlIterations };
+}

@@ -1,7 +1,8 @@
 import { CAPEX_CHECKLIST, type CapexCard } from "./scrape/capex.ts";
 import { capexDeepLink } from "./scrape/capex-link.ts";
 import { SYNTHESIS_TIMEOUT_MS } from "./scrape/limits.ts";
-import type { SearchHit, SourceResult, SpectraAi } from "@/lib/scrape/types";
+import { isUsableSource } from "./scrape/crawl-quality.ts";
+import type { SearchHit, SourceResult, SpectraAi } from "./scrape/types.ts";
 
 /** Widely available chat model. Override with a non-empty `XAI_MODEL`. */
 const DEFAULT_XAI_MODEL = "grok-4.3";
@@ -290,6 +291,7 @@ export function scoreEffectiveness(input: {
   resolvedMode: string;
   /** Share of query tokens found in fetched text, 0–1. Not used in the score. */
   coverage?: number;
+  businessDiscovery?: boolean;
 }): {
   score: number;
   grade: "A" | "B" | "C" | "D" | "F";
@@ -313,17 +315,21 @@ export function scoreEffectiveness(input: {
     input.hits.length ? `${input.hits.length} trafień z wielu źródeł` : "Brak wyników discovery",
   );
 
-  const okSources = input.sources.filter((s) => s.statusCode > 0 && s.statusCode < 400);
+  const usableSources = input.sources.filter(isUsableSource);
+  const blockedSources = input.sources.filter(
+    (s) => !isUsableSource(s) && (s.crawlOutcome === "blocked" || s.statusCode === 403),
+  );
   add(
     "Pobranie stron",
-    okSources.length > 0,
+    usableSources.length > 0,
     25,
-    okSources.length
-      ? `${okSources.length}/${input.sources.length} źródeł HTTP OK`
+    usableSources.length
+      ? `${usableSources.length}/${input.sources.length} użytecznych stron` +
+          (blockedSources.length ? ` · ${blockedSources.length} zablokowanych` : "")
       : "Żadne źródło nie zostało pobrane (blokada / timeout)",
   );
 
-  const words = okSources.reduce((s, x) => s + x.wordCount, 0);
+  const words = usableSources.reduce((s, x) => s + x.wordCount, 0);
   add(
     "Treść",
     words >= 80,
@@ -331,7 +337,7 @@ export function scoreEffectiveness(input: {
     words ? `${words.toLocaleString("pl-PL")} słów w markdown` : "Pusta treść",
   );
 
-  const structured = okSources.reduce((s, x) => s + x.structured.length, 0);
+  const structured = usableSources.reduce((s, x) => s + x.structured.length, 0);
   add(
     "Struktura",
     structured >= 3,
@@ -339,7 +345,7 @@ export function scoreEffectiveness(input: {
     structured ? `${structured} pól meta/schema` : "Brak pól strukturalnych",
   );
 
-  const patterns = okSources.reduce((s, x) => s + x.patterns.length, 0);
+  const patterns = usableSources.reduce((s, x) => s + x.patterns.length, 0);
   add(
     "Wzorce",
     patterns > 0,
@@ -347,12 +353,33 @@ export function scoreEffectiveness(input: {
     patterns ? `${patterns} grup wzorców` : "Brak powtarzalnych list",
   );
 
-  const links = okSources.reduce((s, x) => s + x.links.length, 0);
+  const links = usableSources.reduce((s, x) => s + x.links.length, 0);
   add("Graf linków", links >= 5, 10, links ? `${links} linków do dalszego crawla` : "Mało linków");
 
   const score = max ? Math.round((points / max) * 100) : 0;
-  const grade: "A" | "B" | "C" | "D" | "F" =
+  let grade: "A" | "B" | "C" | "D" | "F" =
     score >= 85 ? "A" : score >= 70 ? "B" : score >= 55 ? "C" : score >= 40 ? "D" : "F";
+
+  const blockedRatio =
+    input.sources.length > 0
+      ? (input.sources.length - usableSources.length) / input.sources.length
+      : 0;
+  if (
+    input.businessDiscovery &&
+    input.sources.length >= 2 &&
+    blockedRatio > 0.5 &&
+    grade === "A"
+  ) {
+    grade = "C";
+    factors.push({
+      label: "Jakość B2B",
+      ok: false,
+      kind: "note",
+      detail: `Większość pobranych stron jest pusta lub zablokowana (${Math.round(blockedRatio * 100)}%) — ocena nie może być A.`,
+    });
+  } else if (blockedRatio > 0.34 && grade === "A") {
+    grade = "B";
+  }
 
   if (typeof input.coverage === "number" && Number.isFinite(input.coverage)) {
     const pct = Math.round(Math.max(0, Math.min(1, input.coverage)) * 100);

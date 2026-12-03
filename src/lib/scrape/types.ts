@@ -70,12 +70,27 @@ export interface MobileInsight {
   isMobileOptimized: boolean;
 }
 
+export type CrawlOutcome = "ok" | "blocked" | "thin" | "error";
+
+export interface CompanyLead {
+  name: string;
+  url?: string;
+  city?: string;
+  region?: string;
+  source: string;
+  snippet: string;
+  nip?: string;
+  krs?: string;
+  regon?: string;
+}
+
 export interface SourceResult {
   url: string;
   title: string;
   description: string;
   markdown: string;
   textPreview: string;
+  crawlOutcome?: CrawlOutcome;
   links: ExtractedLink[];
   media: ExtractedMedia[];
   structured: StructuredField[];
@@ -157,6 +172,8 @@ export interface SpectraResult {
   finishedAt: string;
   ai: SpectraAi;
   effectiveness: EffectivenessReport;
+  /** Firm-centric rows from discovery snippets (search / CapEx). */
+  companyLeads: CompanyLead[];
 }
 
 export interface SpectraRequest {

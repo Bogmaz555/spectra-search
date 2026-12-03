@@ -216,7 +216,7 @@ export function looksBlocked(status: number, body: string): boolean {
   if (status === 401 || status === 403 || status === 429 || status === 503) return true;
   if (body.length > 120_000) return false;
   const head = body.slice(0, 6_000);
-  return /cf-browser-verification|cf-challenge|just a moment|attention required|g-recaptcha|hcaptcha|access denied|please enable javascript|verify you are human|bot detection|enable cookies to continue/i.test(
+  return /cf-browser-verification|cf-challenge|just a moment|attention required|g-recaptcha|hcaptcha|access denied|please enable javascript|verify you are human|bot detection|enable cookies to continue|vercel security checkpoint|security checkpoint|_incapsula_resource|otwierasz stron[eę]/i.test(
     head,
   );
 }
