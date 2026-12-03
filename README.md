@@ -1,5 +1,7 @@
 # SPECTRA — wyszukiwanie wieloźródłowe
 
+Zasady pracy agentów AI (Cursor / Grok Build): [AGENTS.md](AGENTS.md).
+
 Portal wyszukiwania: źródła danych, potem własne pobranie stron. Opcjonalnie **Grok (xAI)** syntezuje odpowiedź.
 
 Darmowa ścieżka działa bez płatnych kluczy. Ekran skanu nie reklamuje dziesięciu bibliotek jako integracji.

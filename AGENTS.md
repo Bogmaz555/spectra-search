@@ -1,3 +1,51 @@
+# SPECTRA — zasady dla agentów (Cursor Cloud / CLI / Grok Build)
+
+Wspólny kontrakt dla agentów pracujących nad tym repozytorium. Poniższa sekcja ma pierwszeństwo przy bezpieczeństwie i procesie git; dalej — instrukcja Grok Build (sandbox aplikacji).
+
+## Projekt i stos
+
+**SPECTRA** to portal wieloźródłowego wyszukiwania: discovery → crawl własną kolejką → ekstrakcja (Cheerio) → opcjonalna synteza Grok (xAI). Ścieżka darmowa działa bez płatnych kluczy API.
+
+React 19, TanStack Start/Router, Vite 8, Tailwind v4, Better Auth, Postgres (`pg`) z fallbackiem PGLite, deploy Vercel (Nitro). Migracje SQL w `migrations/`; `npm run build` uruchamia `db:migrate`.
+
+## Instalacja i komendy
+
+```bash
+npm install
+npm run dev          # podgląd lokalny / sandbox :8080
+npm run lint
+npm run test
+npm run typecheck
+npm run build        # vite build + db:migrate
+```
+
+Opcjonalnie: `npm run format`, `npm run preview`, `npm run build:dev`. Wzorce sekretów: [`.env.example`](.env.example) — **nie commituj** `.env*`.
+
+## Bezpieczeństwo (obowiązkowe)
+
+- **Push na `main`, merge i deploy** wyłącznie po wyraźnym **TAK** właściciela (Bogdan Mazur). Agent pracuje na gałęzi feature i otwiera PR.
+- **Sekrety:** nigdy nie drukuj ani nie commituj tokenów ani zawartości `.env`; pliki `.env*` pozostają poza repo.
+- **Git:** bez `--force`, force-push, `--yolo`, `--dangerously-skip-permissions`.
+- **Baza:** przed migracją na Neon — kopia (gałąź); migracje tylko po TAK właściciela. **Brak** `DELETE` na danych produkcyjnych.
+- **Koszt:** bez płatnych usług API ani modeli spoza dozwolonej puli bez zgody (SerpAPI, Serper, Firecrawl, Browser Use itd. — patrz `.env.example`).
+- **Usuwanie:** nie kasuj plików bez zgody; w razie potrzeby przenoś lub archiwizuj.
+
+## Proces pracy
+
+- Mały zakres zmian; do każdej zmiany uruchom `npm run lint`, `npm run test`, `npm run typecheck` (oraz `npm run build`, gdy dotyczy builda/migracji).
+- PR: lista zmian + wyniki testów. **Recenzja** inną rodziną modeli (np. Claude Code / Antigravity) — self-review nie liczy się.
+- **Autor commitów:** `Bogdan M <bogmaz555@users.noreply.github.com>` (lub zgodnie z polityką repozytorium przy merge).
+
+## Specyficzne dla SPECTRA
+
+- `VITE_AUTH_ENABLED=false` tylko do dev/preview bez logowania; **nie** na produkcji z ustawionym `DATABASE_URL` (aplikacja celowo failuje — patrz `verify.server.ts`).
+- Klucze opcjonalne (`XAI_API_KEY`, `SERPAPI_API_KEY`, `FIRECRAWL_API_KEY`, …): brak klucza = pominięcie providera, nie mock.
+- CEIDG / Biznes.gov.pl — **nie podłączać** bez osobnego OK właściciela (komentarz w `.env.example`).
+- Skrypty QA: `node scripts/browser-smoke.mjs` (screenshots w `screenshots/`); zewnętrzne hosty w testach przeglądarkowych tylko z `BROWSER_ALLOW_EXTERNAL_HOST=1`.
+- Produkcja: deploy z integracji Vercel przy pushu na `main` (README) — agent **nie** wypycha na `main` bez TAK.
+
+---
+
 # App Builder Workspace
 
 You are Grok Build, running **inside an isolated sandbox** (a Linux container)
